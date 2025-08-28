@@ -6,7 +6,8 @@ import logging
 import time
 from typing import Dict, Tuple, Any, Optional, List
 import warnings
-
+from collections import defaultdict
+import random
 # Community detection algorithms
 import community.community_louvain as community_louvain
 import igraph as ig
@@ -303,17 +304,21 @@ class CommunityDetection:
 
         return results
 
-    def run_lpa_semi(self, semi_labels_path: str, max_iter: int = 20) -> Dict[str, Tuple[Dict[Any, Any], float]]:
+    def run_lpa_semi(self, semi_labels_path: str, max_iter: int = 30) -> Dict[str, Tuple[Dict[Any, Any], float]]:
         """
-        Run Semi-Supervised Label Propagation Algorithm.
-        semi_labels_path: CSV file containing 'peerid' and 'label' columns (from LLM labeling)
+        Semi-supervised Label Propagation (weighted, seed-frozen).
+        - semi_labels_path: CSV with columns ['peerid','label'] for seed nodes
+        - Uses edge 'weight' if present; defaults to 1.0
+        - Seeds remain immutable during propagation
         """
-        self.logger.info("🔄 Running Semi-Supervised LPA...")
 
+
+        self.logger.info("🔄 Running Semi-Supervised LPA (weighted, seed-frozen)...")
         results: Dict[str, Tuple[Dict[Any, Any], float]] = {}
+
         try:
-            csv_path = Path(semi_labels_path)
-            if not csv_path.exists():
+            csv_path = Path(semi_labels_path) if semi_labels_path else None
+            if not csv_path or not csv_path.exists():
                 self.logger.warning(f"⚠️ Labels file not found: {semi_labels_path}. Skipping semi-supervised LPA.")
                 return results
 
@@ -322,53 +327,100 @@ class CommunityDetection:
                 self.logger.warning("⚠️ labels CSV must contain 'peerid' and 'label' columns. Skipping.")
                 return results
 
+            # Normalize types to match graph node IDs
             label_map = dict(zip(df_labels["peerid"], df_labels["label"]))
 
-            # Initialize node labels
+            # Initialize node attributes
             nx.set_node_attributes(self.G_nx, None, "label")
-            labeled_set = 0
-            for node, lbl in label_map.items():
-                if node in self.G_nx:
-                    self.G_nx.nodes[node]["label"] = lbl
-                    labeled_set += 1
-            self.logger.info(f"🔖 Initially labeled nodes: {labeled_set}")
+            seeds = set()
+            for n, lbl in label_map.items():
+                if n in self.G_nx:
+                    self.G_nx.nodes[n]["label"] = lbl
+                    seeds.add(n)
+            self.logger.info(f"🔖 Seeded nodes (frozen): {len(seeds)}")
 
-            unlabeled_nodes = [n for n in self.G_nx.nodes if self.G_nx.nodes[n]["label"] is None]
+            # Prepare unlabeled pool
+            unlabeled = [n for n in self.G_nx.nodes if self.G_nx.nodes[n]["label"] is None]
+            if not unlabeled:
+                self.logger.info("ℹ️ No unlabeled nodes. Nothing to propagate.")
+                mapping = {n: self.G_nx.nodes[n]["label"] for n in self.G_nx.nodes}
+                mod = self.modularity(mapping)
+                results["lpa_semi"] = (mapping, mod)
+                return results
 
-            from collections import Counter
-            for it in range(max_iter):
+            # Pre-fetch neighbor lists for speed
+            neighbors = {n: list(self.G_nx.neighbors(n)) for n in self.G_nx.nodes}
+            degrees = dict(self.G_nx.degree())  # for tie-break
+            use_weights = nx.is_weighted(self.G_nx)
+
+            # Propagation loop
+            tolerance = 0  # stop when no changes
+            shuffle_each_iter = True
+            last_changes = None
+
+            for it in range(1, max_iter + 1):
                 changes = 0
-                for node in unlabeled_nodes:
-                    neighbor_labels = [
-                        self.G_nx.nodes[nb]["label"]
-                        for nb in self.G_nx.neighbors(node)
-                        if self.G_nx.nodes[nb]["label"] is not None
-                    ]
-                    if neighbor_labels:
-                        most_common = Counter(neighbor_labels).most_common(1)[0][0]
-                        if self.G_nx.nodes[node]["label"] != most_common:
-                            self.G_nx.nodes[node]["label"] = most_common
-                            changes += 1
-                self.logger.info(f"Iteration {it + 1}: {changes} label changes.")
-                if changes == 0:
+                iter_order = unlabeled if not shuffle_each_iter else random.sample(unlabeled, k=len(unlabeled))
+
+                for node in iter_order:
+                    # Skip seeds (remain frozen)
+                    if node in seeds:
+                        continue
+
+                    score = defaultdict(float)
+                    for nb in neighbors[node]:
+                        lbl = self.G_nx.nodes[nb]["label"]
+                        if lbl is None:
+                            continue
+                        w = 1.0
+                        if use_weights:
+                            w = self.G_nx[node][nb].get("weight", 1.0) or 1.0
+                        score[lbl] += float(w)
+
+                    if not score:
+                        continue
+
+                    # Pick argmax label with stable tie-break:
+                    # (max score, then higher degree label majority, then lexicographic)
+                    max_score = max(score.values())
+                    candidates = [lbl for lbl, sc in score.items() if sc == max_score]
+
+                    if len(candidates) == 1:
+                        chosen = candidates[0]
+                    else:
+                        # tie-break by sum of degrees of neighbors carrying that label
+                        label_degree_sum = {
+                            lbl: sum(degrees[nb] for nb in neighbors[node]
+                                    if self.G_nx.nodes[nb]["label"] == lbl)
+                            for lbl in candidates
+                        }
+                        max_deg = max(label_degree_sum.values())
+                        deg_candidates = [lbl for lbl, v in label_degree_sum.items() if v == max_deg]
+                        chosen = sorted(map(str, deg_candidates))[0]  # stable final tie-break
+
+                    if self.G_nx.nodes[node]["label"] != chosen:
+                        self.G_nx.nodes[node]["label"] = chosen
+                        changes += 1
+
+                self.logger.info(f"Iteration {it}: {changes} changes.")
+                if changes == 0 or changes == last_changes == tolerance:
                     break
+                last_changes = changes
 
-            # Prepare mapping
-            mapping_semi: Dict[Any, Any] = {n: self.G_nx.nodes[n]["label"] for n in self.G_nx.nodes}
-
-            # Encode labels to ints and compute modularity (aligned membership)
-            # Reuse modularity(partition dict) for alignment & weights handling
+            # Build mapping + modularity
+            mapping_semi = {n: self.G_nx.nodes[n]["label"] for n in self.G_nx.nodes}
             mod_score = self.modularity(mapping_semi)
-            results["lpa_semi"] = (mapping_semi, mod_score)
 
+            results["lpa_semi"] = (mapping_semi, mod_score)
             self.logger.info(
-                f"✅ LPA Semi-Supervised: {len(set(mapping_semi.values()))} communities, modularity={mod_score:.4f}"
+                f"✅ LPA Semi (weighted, frozen seeds): {len(set(mapping_semi.values()))} communities, modularity={mod_score:.4f}"
             )
 
         except Exception as e:
-            self.logger.error(f"❌ LPA Semi-Supervised algorithm failed: {e}")
+            self.logger.error(f"❌ LPA Semi-Supervised (weighted) failed: {e}")
 
         return results
+
 
     def run_infomap(self) -> Dict[str, Tuple[Dict[Any, int], float]]:
         """Run Infomap algorithm (weighted if weights exist)."""
@@ -499,11 +551,13 @@ class CommunityDetection:
 if __name__ == "__main__":
     detector = CommunityDetection(
         graph_path="results/telegram_graph.pkl",
-        group_info_path="data/processed/groups_clean.csv"
+        group_info_path="data/processed/groups_clean.csv",
+        results_dir="../results"
     )
-    # If you have labels at results/labels.csv it will be auto-used; otherwise skipped.
-    detector.run_all()
+    # Run algorithms using the labels file
+    detector.run_all(semi_labels_path="../results/labels.csv")
 
-    # Show best algorithm
+    # show best algorithm
     best_algo, best_mod = detector.get_best_algorithm()
     print(f"\n🏆 Best algorithm: {best_algo} (Modularity: {best_mod:.4f})")
+

@@ -1,14 +1,16 @@
 import os
 import time
-from dotenv import load_dotenv
 import logging
 import sqlite3
 import pandas as pd
-from openai import OpenAI
+import requests
+from dotenv import load_dotenv
 
-class BatchLabeler:
-    def __init__(self, api_key: str, input_path: str, db_path: str = "labels.db", batch_size: int = 10, sleep_time: float = 1.5):
-        self.client = OpenAI(api_key=api_key)
+class BatchLabelerOpenRouter:
+    def __init__(self, api_key: str, input_path: str, db_path: str = "labels.db", batch_size: int = 20, sleep_time: float = 1.5):
+        self.api_key = api_key
+        self.model = "meta-llama/llama-3.3-70b-instruct"
+        self.api_url = "https://openrouter.ai/api/v1/chat/completions"
         self.input_path = input_path
         self.db_path = db_path
         self.batch_size = batch_size
@@ -20,11 +22,11 @@ class BatchLabeler:
 
     def _setup_logger(self):
         logging.basicConfig(
-            filename="labeling.log",
+            filename="labeling_degree_openrouter.log",
             level=logging.INFO,
             format="%(asctime)s - %(levelname)s - %(message)s"
         )
-        self.logger = logging.getLogger("BatchLabeler")
+        self.logger = logging.getLogger("BatchLabelerOpenRouter")
 
     def _init_db(self):
         self.conn = sqlite3.connect(self.db_path)
@@ -41,31 +43,42 @@ class BatchLabeler:
 
     def _check_api(self):
         try:
-            test_response = self.client.models.list()
-            print("✅ اتصال موفق به OpenAI API برقرار شد.")  # ← اضافه کن برای تست
-            self.logger.info("✅ اتصال موفق به OpenAI API برقرار شد.")
+            r = requests.get("https://openrouter.ai/api/v1/models", headers={"Authorization": f"Bearer {self.api_key}"})
+            r.raise_for_status()
+            print("✅ Successfully connected to OpenRouter API.")
+            self.logger.info("Connected to OpenRouter API.")
         except Exception as e:
-            print(f"❌ اتصال به OpenAI API ناموفق بود: {e}")
-            self.logger.error(f"❌ اتصال به OpenAI API ناموفق بود: {e}")
+            print(f"❌ Failed to connect to OpenRouter API: {e}")
+            self.logger.error(f"API connection failed: {e}")
             raise
 
-
-    def get_topic_label(self, name: str, about: str, model: str = "gpt-4") -> str:
+    def get_topic_label(self, name: str, about: str) -> str:
         prompt = f"""گروهی در تلگرام با این مشخصات داریم:
 
-        نام گروه: {name}
-        توضیحات: {about}
+نام گروه: {name}
+توضیحات: {about}
 
-این گروه در چه زمینه هست در یک کلمه مشخص کن این گروه در چه دسته بندی قرار میگیرد . این ها گروهای تلگرامی هستن با توجه به این که این که تلگرام یک شبکه اجتماعی هست تو باید بگویی که این گروها در چه زمنیه هستند فقط دو کلمه به عنوان لیبل بگو 
-        """
+این گروه در چه زمینه هست؟ فقط و فقط یک کلمه به عنوان لیبل فارسی بده (مثلاً: پزشکی، بدنسازی، خبری، آشپزی، گپ دوستانه، تفریحی و...)."""
+
         try:
-            response = self.client.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=20
+            response = requests.post(
+                self.api_url,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "user", "content": prompt}
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 30
+                },
+                timeout=60
             )
-            return response.choices[0].message.content.strip()
+            response.raise_for_status()
+            return response.json()["choices"][0]["message"]["content"].strip()
         except Exception as e:
             self.logger.error(f"❌ API Error for name={name}: {e}")
             return f"ERROR: {e}"
@@ -77,12 +90,12 @@ class BatchLabeler:
     def run(self):
         df = pd.read_csv(self.input_path)
         total = len(df)
-        self.logger.info(f"شروع برچسب‌گذاری {total} گروه")
+        self.logger.info(f"Started labeling {total} groups")
 
         batch = []
 
         for idx, row in df.iterrows():
-            peerid = row["peerid"]
+            peerid = row["node"]
             if self.already_labeled(peerid):
                 continue
 
@@ -91,16 +104,16 @@ class BatchLabeler:
 
             if len(batch) >= self.batch_size:
                 self._save_batch(batch)
-                self.logger.info(f"✅ Batch ذخیره شد تا index {idx}")
+                self.logger.info(f"✅ Batch saved up to index {idx}")
                 batch = []
                 time.sleep(self.sleep_time)
 
         if batch:
             self._save_batch(batch)
-            self.logger.info("✅ Batch نهایی ذخیره شد.")
+            self.logger.info("✅ Final batch saved.")
 
         self.conn.close()
-        self.logger.info("🎉 عملیات برچسب‌گذاری کامل شد.")
+        self.logger.info("🎉 Labeling operation completed.")
 
     def _save_batch(self, batch_data):
         self.cursor.executemany(
@@ -110,14 +123,15 @@ class BatchLabeler:
         self.conn.commit()
 
 
-
 if __name__ == "__main__":
-    print("🔐 API Key:", os.getenv("OPENAI_API_KEY"))
     load_dotenv()
-    labeler = BatchLabeler(
-        api_key=os.getenv("OPENAI_API_KEY"),
-        input_path="data/processed/groups_clean.csv",
-        db_path="results/mistral8B_labels.db",
+    api_key = os.getenv("OPENROUTER_API_KEY")  # Set this in your .env file
+    print("🔐 Using API Key:", "Yes" if api_key else "Missing!")
+
+    labeler = BatchLabelerOpenRouter(
+        api_key=api_key,
+        input_path="/mnt/d/Uni/thesis/dissertation/telegram_community_detection/results/top1000_degree_nodes_enriched.csv",
+        db_path="results/top1000_degree_nodes_enriched_label.db",
         batch_size=50,
         sleep_time=2
     )
